@@ -244,6 +244,32 @@
   }
   function resetDraft() { sessionDrafts.delete(store.activeId); sessionEventOrigins.delete(store.activeId); draft = current(); draftSource = store.activeId; }
   window.clearPlanningProposal = () => { sessionDrafts.delete(store.activeId); draft=null; draftSource=null; if(activeView==='planning'){resetDraft();renderPlanning();} };
+  function solvePayoff(plan,target){
+    if(!(plan.principal>0))return {error:'Enter a positive outstanding balance in the calculator first.'};
+    const events=eventsOf(plan), last=events.at(-1)?.month ?? -1;
+    if(last>=target)return {error:'Choose '+planDate(plan,last)+' or later to include the last event, or move that event earlier.'};
+    const trial={...plan};
+    if(plan.actions[0]?.emi!=null){
+      const result=calculate({...plan,emi:plan.actions[0].emi});
+      return {error:'A first-month EMI event sets the payment to '+money(plan.actions[0].emi,plan.currency)+'. '+(!result.error && result.rows.length>last?'Projected payoff is '+planDate(plan,result.rows.length-1)+'. ':'')+'Edit or move that event to let the starting EMI change.'};
+    }
+    // Search whole paise. A high EMI can skip an event or leave too little for a down payment.
+    let lo=1,hi=Number.MAX_SAFE_INTEGER,best=null;
+    while(lo<=hi){
+      const mid=lo+Math.floor((hi-lo)/2);
+      trial.emi=mid/100;
+      const r=calculate(trial);
+      if(r.excessDown || (!r.error && r.rows.length<=last)){
+        hi=mid-1;
+      }else if(r.error || r.rows.length>target){
+        lo=mid+1;
+      }else{
+        best={emi:trial.emi,months:r.rows.length,count:events.length};
+        hi=mid-1;
+      }
+    }
+    return best || {error:'No starting EMI can meet this deadline while keeping every event. Try a later month or adjust scheduled EMI changes and down payments.'};
+  }
   function summary(plan) {
     const result = calculate(plan);
     const orphan = eventsOf(plan).find(e => e.month >= result.rows.length);
@@ -329,8 +355,15 @@
     input.closest('.draft-event').open=true;input.scrollIntoView({block:'center',behavior:'smooth'});input.focus();
     draftError('Correct the event month or value before saving. The preview uses the last valid values.');return false;
   }
+  function syncGoalUpdate(){
+    const row=document.getElementById('goalUpdate');
+    const value=parseAmount(document.getElementById('goalEmi').value);
+    row.hidden=!Number.isFinite(value)||value<=0||value===Number(state.emi);
+    row.querySelector('span').textContent=row.hidden?'':'Starting EMI '+money(state.emi,state.currency)+' \u2192 '+money(value,state.currency);
+  }
   function renderPreview() {
     const target = document.getElementById('planningPreview'); if (!target || !draft || draftSource !== store.activeId) return;
+    document.getElementById('goalResult')?.replaceChildren();
     const base = summary(current()), proposed = summary(draft), changes=proposalChanges();
     const emiChanged=Number(draft.emi)!==Number(state.emi), eventChanges=changes.length>0, changed=emiChanged||eventChanges;
     const previewPalette=document.documentElement.dataset.theme==='light'?['#694bc4','#087b6b']:['#b7a6ff','#63dec4'];
@@ -348,7 +381,8 @@
     }).join('');
     const summaryHtml=changed?`<section class="preview-changes"><h4>What changed</h4><p class="small">Temporary changes compared with the saved plan.</p><ul>${emiSummary}${eventSummary}</ul></section>`:'<p class="small preview-no-changes">No unsaved changes. Add or edit an event to explore its impact.</p>';
     const currentInterest=base.complete?money(base.interest,draft.currency):'Not available',proposedInterest=proposed.complete?money(proposed.interest,draft.currency):'Not available';
-    target.innerHTML = `<div class="preview-head"><div><h3>Preview the impact</h3><p class="small">Updates automatically as you change the proposal.</p></div><div class="preview-status">${changed?'<span class="preview-unsaved">Unsaved changes</span>':''}</div></div>${proposalValidation(draft,proposed.result)}<div class="preview-validation" id="previewInputIssue" role="alert" hidden><strong>Event input needs attention</strong><p>Correct the month or value before saving. The preview uses the last valid event values.</p><button type="button" class="button preview-review" data-preview-review="input">Review input</button></div>${!base.complete?'<p class="planning-warning">The current plan needs a complete repayment schedule for a full comparison.</p>':''}<div class="preview-grid"><div><span>Payoff</span><strong>${esc(base.payoff)}</strong><small>Current</small></div><div><span>Payoff</span><strong>${esc(proposed.payoff)}</strong><small>Proposed</small></div><div><span>Interest</span><strong>${esc(currentInterest)}</strong><small>Current</small></div><div><span>Interest</span><strong>${esc(proposedInterest)}</strong><small>Proposed</small></div></div>${impact}${summaryHtml}${base.complete&&proposed.complete?`<div class="comparison-legend"><span><i class="dot" style="background:${previewPalette[0]}"></i>Current</span><span><i class="dot" style="background:${previewPalette[1]}"></i>Proposed</span></div><div class="comparison-chart">${balanceChart([{plan:{data:current()},info:base},{plan:{data:draft},info:proposed}],previewPalette)}</div><p class="small">Outstanding balance by calendar month.</p>`:''}`;
+    const previewChart = base.complete&&proposed.complete?`<div class="comparison-legend"><span><i class="dot" style="background:${previewPalette[0]}"></i>Current</span><span><i class="dot" style="background:${previewPalette[1]}"></i>Proposed</span></div><div class="comparison-chart">${balanceChart([{plan:{data:current()},info:base},{plan:{data:draft},info:proposed}],previewPalette)}</div><p class="small">Outstanding balance by calendar month.</p>`:'';
+    target.innerHTML = `<div class="preview-head"><div><h3>Preview the impact</h3><p class="small">Updates automatically as you change the proposal.</p></div><div class="preview-status">${changed?'<span class="preview-unsaved">Unsaved changes</span>':''}</div></div>${previewChart}${proposalValidation(draft,proposed.result)}<div class="preview-validation" id="previewInputIssue" role="alert" hidden><strong>Event input needs attention</strong><p>Correct the month or value before saving. The preview uses the last valid event values.</p><button type="button" class="button preview-review" data-preview-review="input">Review input</button></div>${!base.complete?'<p class="planning-warning">The current plan needs a complete repayment schedule for a full comparison.</p>':''}<div class="preview-grid"><div><span>Payoff</span><strong>${esc(base.payoff)}</strong><small>Current</small></div><div><span>Payoff</span><strong>${esc(proposed.payoff)}</strong><small>Proposed</small></div><div><span>Interest</span><strong>${esc(currentInterest)}</strong><small>Current</small></div><div><span>Interest</span><strong>${esc(proposedInterest)}</strong><small>Proposed</small></div></div>${impact}${summaryHtml}`;
     target.onclick=e=>{
       const button=e.target.closest('[data-preview-review]');if(!button)return;
       if(button.dataset.previewReview==='input'){requireValidEventInputs();return}
@@ -358,13 +392,13 @@
       if(row){row.open=true;row.scrollIntoView({block:'center',behavior:'smooth'});row.querySelector('.event-value-number')?.focus()}
     };
     syncPreviewInputWarning();
-    document.getElementById('proposalActions').hidden = !changed;
+    document.getElementById('proposalActions').hidden = !eventChanges;
+    syncGoalUpdate();
     document.getElementById('discardDraft').hidden = !eventChanges;
-    document.getElementById('proposalSaveNote').hidden = !changed;
-    document.getElementById('proposalCopy').hidden = !changed;
-    const apply = document.getElementById('applyExisting'), copyButton = document.getElementById('applyCopy');
+    document.getElementById('proposalSaveNote').hidden = !eventChanges;
+    const apply = document.getElementById('applyExisting');
     if (apply) apply.disabled = false;
-    if (copyButton) copyButton.disabled = !proposed.complete;
+    return {previewChart,base,proposed};
   }
   function isTemporaryEvent(month, type) {
     const proposed=draft.actions[month], saved=state.actions[month];
@@ -394,7 +428,7 @@
     const changedCards=changed.map(e=>`<div class="proposal-confirm-event event-${e.type}"><span class="event-marker" aria-hidden="true"></span><span class="proposal-confirm-details"><strong>${esc(e.name)}</strong><span class="temporary-proposed">Temporary Proposed Event</span><span class="small">${esc(types[e.type])} &middot; ${esc(planDate(proposal,e.month))}</span></span><strong class="proposal-confirm-value">${esc(eventValueLabel(e.type,e.value))}</strong></div>`).join('');
     const removedCards=removed.map(e=>`<div class="proposal-confirm-event proposal-removed"><span class="event-marker" aria-hidden="true"></span><span class="proposal-confirm-details"><strong>${esc(e.name)}</strong><span class="proposal-removed-tag">Removed in proposal</span><span class="small">${esc(types[e.type])} &middot; ${esc(planDate(state,e.month))}</span></span><strong class="proposal-confirm-value">${esc(eventValueLabel(e.type,e.value))}</strong></div>`).join('');
     const emiChange=Number(proposal.emi)!==Number(state.emi)?`<p class="small proposal-confirm-emi">Starting EMI: ${esc(money(state.emi,state.currency))} &rarr; ${esc(money(proposal.emi,proposal.currency))}</p>`:'';
-    root.innerHTML=`<div class="modalback proposal-confirm-backdrop"><section class="card modal proposal-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="proposalConfirmTitle" aria-describedby="proposalConfirmDescription"><div class="eyebrow">Review proposal</div><h2 id="proposalConfirmTitle">Save these changes?</h2><p class="small" id="proposalConfirmDescription">${destination==='copy'?'A new plan will be created.':'These changes will update the current saved plan.'} Cancel keeps editing.</p><div class="proposal-confirm-list">${changedCards}${removedCards}${!changed.length&&!removed.length&&!emiChange?'<p class="small">There are no temporary event changes in this proposal.</p>':''}</div>${emiChange}<div class="proposal-confirm-actions"><button type="button" class="button" id="proposalCancel">Cancel</button><button type="button" class="button primary" id="proposalSave">Save</button></div></section></div>`;
+    root.innerHTML=`<div class="modalback proposal-confirm-backdrop"><section class="card modal proposal-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="proposalConfirmTitle" aria-describedby="proposalConfirmDescription"><div class="eyebrow">Review proposal</div><h2 id="proposalConfirmTitle">Save these changes?</h2><p class="small" id="proposalConfirmDescription">${destination==='emi'?'Only the starting EMI will change. Unsaved events stay in the planner.':'Only the listed event changes will be saved.'} Cancel keeps editing.</p><div class="proposal-confirm-list">${changedCards}${removedCards}${!changed.length&&!removed.length&&!emiChange?'<p class="small">There are no temporary event changes in this proposal.</p>':''}</div>${emiChange}<div class="proposal-confirm-actions"><button type="button" class="button" id="proposalCancel">Cancel</button><button type="button" class="button primary" id="proposalSave">Save</button></div></section></div>`;
     const previous=document.activeElement;
     function close(restore=true){document.removeEventListener('keydown',onKey);root.innerHTML='';if(restore&&previous?.isConnected)previous.focus();}
     function onKey(e){if(e.key==='Escape'){e.preventDefault();close();}}
@@ -419,8 +453,10 @@
   function renderPlanning() {
     const page = document.getElementById('planningPage');
     if(!activePlan()){page.innerHTML='<div class="card workspace-card no-loan-plan"><h3>No Loan Plan</h3><p>Try creating a new loan plan.</p><button type="button" class="button" id="planningCreatePlan">Create new plan</button></div>';document.getElementById('planningCreatePlan').onclick=()=>{showPage('calculator');document.getElementById('createFirstPlan').click()};return}
-    const monthSliderMax=Math.min(1200,Math.max(120,summary(draft).months+24));
-    page.innerHTML = `<div class="workspace-heading"><div><div class="eyebrow">Explore before you commit</div><h2>Interactive planner<span>.</span></h2><p class="small">Try changes to ${esc(activePlan().name)} without changing the saved plan.</p><label class="plan-picker planning-plan-picker" for="planningPlanSelect">Select loan plan<select id="planningPlanSelect" aria-label="Select loan plan"></select></label></div><div class="workspace-heading-actions"><button type="button" class="button page-shortcut" id="openCalculator"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8M8 11h2m4 0h2M8 15h2m4 0h2M8 18h2m4 0h2"/></svg>Loan calculator</button></div></div>${warning()}<div class="planning-layout"><div class="planning-column"><section class="card workspace-card"><div class="preview-head proposed-header"><div><h3>Proposed events</h3><p class="small">Events are listed in order. Temporary proposals are discarded unless saved.</p></div><div class="proposal-header-actions" id="proposalActions" hidden><button class="button" id="discardDraft">Discard all proposed events</button><button class="button primary" id="applyExisting">Save changes</button></div></div><details class="add-event-form" id="newEventForm"><summary><span class="add-event-plus" aria-hidden="true">+</span><span class="add-event-heading"><strong>Add new event</strong><small>Explore a change to your loan</small></span><svg class="add-event-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></summary><div class="add-event-content"><div class="add-event-rule"><span class="add-event-rule-icon" aria-hidden="true">i</span><div><strong>One event of each type per month</strong><p>Events apply before the month&#39;s interest and EMI.</p></div></div><div class="event-edit"><label>Event type<select id="draftType"><option value="down">Down payment</option><option value="disbursement">Additional disbursement</option><option value="emi">EMI change</option><option value="rate">Interest rate change</option></select></label><label>Event name<input id="draftName" type="text" maxlength="80" placeholder="Optional"></label></div><div class="event-edit"><label>Month number<input id="draftMonth" type="number" min="1" max="1200" value="1" aria-describedby="draftMonthDate"><span class="event-month-date" id="draftMonthDate" aria-live="polite">${esc(planDate(draft,0))}</span><input class="range add-event-range" id="draftMonthRange" type="range" min="1" max="${monthSliderMax}" step="1" value="1" aria-label="Select event month" aria-valuetext="${esc(planDate(draft,0))}"><span class="limits add-event-range-limits"><span>${esc(planDate(draft,0))}</span><span id="draftMonthRangeEnd">${esc(planDate(draft,monthSliderMax-1))}</span></span></label><label><span id="draftValueLabel">Amount</span><input id="draftValue" type="text" inputmode="decimal" placeholder="Enter an amount"><span class="add-event-range-spacer" aria-hidden="true"></span><input class="range add-event-range" id="draftValueRange" type="range" min="0" max="1000000" step="1000" value="0" aria-label="Adjust event amount"><span class="limits add-event-range-limits"><span id="draftValueRangeStart">0</span><span id="draftValueRangeEnd"></span></span></label></div><div class="add-event-preview" aria-live="polite"><div class="add-event-preview-label"><span>Event summary</span><span>Temporary until saved</span></div><div class="add-event-preview-details"><div><strong id="draftSummaryName"></strong><span id="draftSummaryType"></span></div><div><span id="draftSummaryMonth"></span><strong id="draftSummaryValue"></strong></div></div><p class="add-event-type-help" id="draftTypeHelp"></p></div><div class="add-event-footer"><span class="small">Review your changes in the preview.</span><button class="button primary" id="addDraftEvent"><span aria-hidden="true">+</span> Add event</button></div></div></details><p class="planning-warning" id="draftError" role="alert"></p><div id="draftEvents"></div><p class="small save-proposal-note" id="proposalSaveNote" hidden>Saving updates the current plan with all proposed events and the proposed starting EMI.</p><details class="save-proposal-copy" id="proposalCopy" hidden><summary>Save as a new plan</summary><label class="copy-name">Name for a new copy<input id="copyName" type="text" maxlength="80" placeholder="Name this proposal"></label><button class="button" id="applyCopy">Save as new plan</button></details><p class="small" id="applyMessage" aria-live="polite"></p></section><section class="card workspace-card"><h3>Plan a payoff goal</h3><p class="small">Estimate the starting EMI needed to pay off by a chosen month, including scheduled events. Existing EMI-change events remain in effect.</p><div class="event-edit"><label>Target payoff month<input id="goalDate" type="month" value="${draft.year}-${String(draft.month+1).padStart(2,'0')}"></label><label>Or try a monthly EMI<input id="goalEmi" type="text" inputmode="decimal" value="${formatAmountInput(draft.emi)}"></label></div><div class="planning-actions"><button class="button" id="findGoal">Suggest EMI</button><button class="button" id="tryEmi">Preview EMI</button></div><p class="small" id="goalResult" aria-live="polite"></p></section></div><div class="planning-column"><section class="card workspace-card" id="planningPreview"></section></div></div>`;
+    const forecast=summary(draft);
+    const monthSliderMax=Math.min(1200,Math.max(120,forecast.months+24));
+    const goalMonth=new Date(draft.year,draft.month+Math.max(0,forecast.months-1,eventsOf(draft).at(-1)?.month ?? 0),1);
+    page.innerHTML = `<div class="workspace-heading"><div><div class="eyebrow">Explore before you commit</div><h2>Interactive planner<span>.</span></h2><p class="small">Try changes to ${esc(activePlan().name)} without changing the saved plan.</p><label class="plan-picker planning-plan-picker" for="planningPlanSelect">Select loan plan<select id="planningPlanSelect" aria-label="Select loan plan"></select></label></div><div class="workspace-heading-actions"><button type="button" class="button page-shortcut" id="openCalculator"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8M8 11h2m4 0h2M8 15h2m4 0h2M8 18h2m4 0h2"/></svg>Loan calculator</button></div></div>${warning()}<div class="planning-layout"><div class="planning-column"><section class="card workspace-card"><div class="preview-head proposed-header"><div><h3>Proposed events</h3><p class="small">Events are listed in order. Temporary proposals are discarded unless saved.</p></div><div class="proposal-header-actions" id="proposalActions" hidden><button class="button" id="discardDraft">Discard all proposed events</button><button class="button primary" id="applyExisting">Save events</button></div></div><details class="add-event-form" id="newEventForm"><summary><span class="add-event-plus" aria-hidden="true">+</span><span class="add-event-heading"><strong>Add new event</strong><small>Explore a change to your loan</small></span><svg class="add-event-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></summary><div class="add-event-content"><div class="add-event-rule"><span class="add-event-rule-icon" aria-hidden="true">i</span><div><strong>One event of each type per month</strong><p>Events apply before the month&#39;s interest and EMI.</p></div></div><div class="event-edit"><label>Event type<select id="draftType"><option value="down">Down payment</option><option value="disbursement">Additional disbursement</option><option value="emi">EMI change</option><option value="rate">Interest rate change</option></select></label><label>Event name<input id="draftName" type="text" maxlength="80" placeholder="Optional"></label></div><div class="event-edit"><label>Month number<input id="draftMonth" type="number" min="1" max="1200" value="1" aria-describedby="draftMonthDate"><span class="event-month-date" id="draftMonthDate" aria-live="polite">${esc(planDate(draft,0))}</span><input class="range add-event-range" id="draftMonthRange" type="range" min="1" max="${monthSliderMax}" step="1" value="1" aria-label="Select event month" aria-valuetext="${esc(planDate(draft,0))}"><span class="limits add-event-range-limits"><span>${esc(planDate(draft,0))}</span><span id="draftMonthRangeEnd">${esc(planDate(draft,monthSliderMax-1))}</span></span></label><label><span id="draftValueLabel">Amount</span><input id="draftValue" type="text" inputmode="decimal" placeholder="Enter an amount"><span class="add-event-range-spacer" aria-hidden="true"></span><input class="range add-event-range" id="draftValueRange" type="range" min="0" max="1000000" step="1000" value="0" aria-label="Adjust event amount"><span class="limits add-event-range-limits"><span id="draftValueRangeStart">0</span><span id="draftValueRangeEnd"></span></span></label></div><div class="add-event-preview" aria-live="polite"><div class="add-event-preview-label"><span>Event summary</span><span>Temporary until saved</span></div><div class="add-event-preview-details"><div><strong id="draftSummaryName"></strong><span id="draftSummaryType"></span></div><div><span id="draftSummaryMonth"></span><strong id="draftSummaryValue"></strong></div></div><p class="add-event-type-help" id="draftTypeHelp"></p></div><div class="add-event-footer"><span class="small">Review your changes in the preview.</span><button class="button primary" id="addDraftEvent"><span aria-hidden="true">+</span> Add event</button></div></div></details><p class="planning-warning" id="draftError" role="alert"></p><div id="draftEvents"></div><p class="small save-proposal-note" id="proposalSaveNote" hidden>Save events updates only scheduled events. Use Update EMI below to change the starting EMI.</p><p class="small" id="applyMessage" aria-live="polite"></p></section><section class="card workspace-card"><h3>Plan a payoff goal</h3><p class="small">Estimate the starting EMI needed to pay off by a chosen month, including scheduled events. Existing EMI-change events remain in effect.</p><div class="event-edit"><label>Target payoff month<input id="goalDate" type="month" value="${goalMonth.getFullYear()}-${String(goalMonth.getMonth()+1).padStart(2,'0')}"></label><label>Or try a monthly EMI<input id="goalEmi" type="text" inputmode="decimal" value="${formatAmountInput(draft.emi)}"></label></div><div class="planning-actions goal-actions"><button class="button" id="findGoal">Suggest EMI</button><button class="button" id="tryEmi">Preview EMI</button></div><div class="small" id="goalResult" aria-live="polite"></div><div id="goalUpdate" hidden><span class="small"></span><button type="button" class="button primary" id="updateEmi">Update EMI</button></div></section></div><div class="planning-column"><section class="card workspace-card"><div id="planningPreview"></div></section></div></div>`;
     syncPlanSelectors();
     document.getElementById('openCalculator').onclick = () => showPage('calculator');
     document.getElementById('openCalculator').insertAdjacentHTML('afterend', '<button type="button" class="button journey-launch" id="plannerJourney"><span aria-hidden="true">&#10022;</span> Loan journey</button>');
@@ -463,7 +499,7 @@
     valueRange.oninput=()=>{valueInput.value=document.getElementById('draftType').value==='rate'?String(Number(valueRange.value)):formatAmountInput(valueRange.value);syncNewEventValue()};
     document.getElementById('draftType').onchange=()=>{valueInput.value=document.getElementById('draftType').value==='rate'?valueInput.value.replace(/,/g,''):formatAmountInput(valueInput.value);syncNewEventValue()};
     syncNewEventMonth();syncNewEventValue();
-    document.getElementById('goalEmi').oninput=e=>formatAmountEditing(e.target);
+    document.getElementById('goalEmi').oninput=e=>{formatAmountEditing(e.target);syncGoalUpdate();document.getElementById('goalResult').replaceChildren()};
     document.getElementById('addDraftEvent').onclick=()=>{
       const type=document.getElementById('draftType').value, month=Number(document.getElementById('draftMonth').value)-1, raw=document.getElementById('draftValue').value, value=parseAmount(raw), name=document.getElementById('draftName').value;
       if(!Number.isInteger(month)||month<0||month>=1200||raw===''||!Number.isFinite(value)||value<0||(type!=='rate'&&value<=0)){draftError('Enter a valid month and a positive amount (zero is allowed for a rate).');return}
@@ -485,22 +521,65 @@
         updateTemporaryTag(row);row.querySelector('.event-month-number').value=next+1;row.querySelector('.event-month-range').value=next+1;row.querySelector('.event-top .small').textContent=`${types[type]} · ${planDate(draft,next)}`;draftError('');renderPreview();
       }
     };
-    document.getElementById('draftEvents').onclick=e=>{const button=e.target.closest('.event-delete, .event-discard, .event-save');if(!button)return;const row=button.closest('.draft-event'),month=Number(row.dataset.month),type=row.dataset.type;const origins=sessionEventOrigins.get(store.activeId),key=`${type}:${month}`;const origin=origins?.has(key)?origins.get(key):(state.actions[month]?.[type]!=null?month:null);if(button.classList.contains('event-save')){if(!requireValidEventInputs(row))return;const proposal=current();if(origin!==month && proposal.actions[month]?.[type]!=null){draftError('A saved event of this type already exists in that month. Resolve it before saving.');return}if(origin!=null && origin!==month)removeEvent(proposal,origin,type);const event=draft.actions[month];setEvent(proposal,month,type,event[type],event.names?.[type]||'');const result=summary(proposal);if(!result.complete){draftError(result.result.error||'Complete the loan details before saving this event.');return}draftError('');confirmProposalSave(()=>{state.actions=copy(proposal.actions);origins?.delete(key);update(false);renderEvents();renderPreview();document.getElementById('applyMessage').textContent='Event saved to the current plan.'},'existing',proposal);return}const event=eventsOf(draft).find(item=>item.month===month&&item.type===type);if(!event)return;const temporary=isTemporaryEvent(month,type);confirmEventRemoval({title:'Delete this event?',description:temporary&&origin==null?'This temporary event will be removed from the proposal.':'This event will be removed from the proposal. Save changes to update the saved plan.',items:[{event,tag:temporary?'Temporary Proposed Event':'Saved event',plan:draft}],confirmLabel:'Delete event',onConfirm:()=>{removeEvent(draft,month,type);origins?.delete(key);renderEvents();renderPreview();document.querySelector('#newEventForm > summary').focus()}})};
-    document.getElementById('tryEmi').onclick=()=>{let value=parseAmount(document.getElementById('goalEmi').value);if(!Number.isFinite(value)||value<=0){document.getElementById('goalResult').textContent='Enter a positive monthly EMI.';return}draft.emi=value;renderPreview();document.getElementById('goalResult').textContent='The preview uses this starting EMI; later EMI-change events still apply.'};
-    document.getElementById('findGoal').onclick=()=>{
-      const match=/^(\d{4})-(\d{2})$/.exec(document.getElementById('goalDate').value), out=document.getElementById('goalResult');
-      if(!match){out.textContent='Choose a target month.';return}const target=(+match[1]-draft.year)*12+(+match[2]-1-draft.month)+1;
-      if(target<1||target>1200){out.textContent='Choose a target between the first EMI and 100 years later.';return}
-      const trial=copy(draft);let lo=0,hi=Math.max(draft.emi,1);const meets=value=>{trial.emi=value;const r=calculate(trial);return !r.error && r.rows.length>0 && r.rows.length<=target};
-      while(hi<1e15&&!meets(hi))hi*=2;
-      if(!meets(hi)){out.textContent='No starting EMI could be found with these events. Review later EMI changes or the target.';return}
-      for(let i=0;i<65;i++){const mid=(lo+hi)/2;if(meets(mid))hi=mid;else lo=mid}
-      const suggested=Math.ceil(hi*100)/100;trial.emi=suggested;const verified=calculate(trial);
-      if(verified.error||verified.rows.length>target||eventsOf(trial).some(e=>e.month>=verified.rows.length)){out.textContent='The suggested EMI would pay off the loan before a scheduled event. Review the target or event dates.';return}
-      draft.emi=suggested;document.getElementById('goalEmi').value=formatAmountInput(suggested);out.textContent=`Suggested starting EMI: ${money(suggested,draft.currency)}. The preview accounts for scheduled events; later EMI changes remain in effect.`;renderPreview();
+    document.getElementById('draftEvents').onclick=e=>{const button=e.target.closest('.event-delete, .event-discard, .event-save');if(!button)return;const row=button.closest('.draft-event'),month=Number(row.dataset.month),type=row.dataset.type;const origins=sessionEventOrigins.get(store.activeId),key=`${type}:${month}`;const origin=origins?.has(key)?origins.get(key):(state.actions[month]?.[type]!=null?month:null);if(button.classList.contains('event-save')){if(!requireValidEventInputs(row))return;const proposal=current();if(origin!==month && proposal.actions[month]?.[type]!=null){draftError('A saved event of this type already exists in that month. Resolve it before saving.');return}if(origin!=null && origin!==month)removeEvent(proposal,origin,type);const event=draft.actions[month];setEvent(proposal,month,type,event[type],event.names?.[type]||'');const result=summary(proposal);if(!result.complete){draftError(result.result.error||'Complete the loan details before saving this event.');return}draftError('');confirmProposalSave(()=>{state.actions=copy(proposal.actions);origins?.delete(key);update(false);renderEvents();renderPreview();document.getElementById('applyMessage').textContent='Event saved to the current plan.'},'existing',proposal);return}const event=eventsOf(draft).find(item=>item.month===month&&item.type===type);if(!event)return;const temporary=isTemporaryEvent(month,type);confirmEventRemoval({title:'Delete this event?',description:temporary&&origin==null?'This temporary event will be removed from the proposal.':'This event will be removed from the proposal. Select Save events to update the saved plan.',items:[{event,tag:temporary?'Temporary Proposed Event':'Saved event',plan:draft}],confirmLabel:'Delete event',onConfirm:()=>{removeEvent(draft,month,type);origins?.delete(key);renderEvents();renderPreview();document.querySelector('#newEventForm > summary').focus()}})};
+    document.getElementById('tryEmi').onclick=()=>{
+      const out=document.getElementById('goalResult');
+      const value=parseAmount(document.getElementById('goalEmi').value);
+      if(!Number.isFinite(value)||value<=0){out.textContent='Enter a positive monthly EMI.';return}
+      if(!requireValidEventInputs()){out.textContent='Correct the highlighted event first.';return}
+      draft.emi=value;
+      const {previewChart,base,proposed}=renderPreview();
+      if(!previewChart){
+        out.textContent=proposed.result.error || 'Complete the saved plan to compare both balances. Proposed payoff is '+proposed.payoff+'.';
+        return;
+      }
+      const same=base.result.rows.length===proposed.result.rows.length &&
+        base.result.rows.every((row,i)=>Math.abs(row.balance-proposed.result.rows[i].balance)<0.005);
+      out.innerHTML=`<strong>Projected payoff</strong><div>Current ${esc(base.payoff)} &middot; Proposed ${esc(proposed.payoff)}</div>
+        ${previewChart}${same?'<div>Both balance curves overlap.</div>':''}`;
     };
-    document.getElementById('applyExisting').onclick=()=>{if(!requireValidEventInputs())return;const proposed=summary(draft);if(!proposed.complete){draftError(proposed.result.error || 'Complete the loan details before saving.');document.getElementById('draftError').scrollIntoView({block:'nearest'});return}draftError('');confirmProposalSave(()=>{Object.assign(state,copy(draft));update(false);resetDraft();renderPlanning();document.getElementById('applyMessage').textContent='The current plan has been updated.'},'existing')};
-    document.getElementById('applyCopy').onclick=()=>{if(!requireValidEventInputs()||!summary(draft).complete)return;const name=document.getElementById('copyName').value.trim(),message=document.getElementById('applyMessage');if(!name){message.textContent='Enter a name for the new plan.';return}confirmProposalSave(()=>{const p={id:uid(),name,data:copy(draft)};store.plans.push(p);if(!save()){store.plans.pop();message.textContent=storageWarning;return}message.textContent='New plan saved. Find it in Loan compare.'},'copy')};
+    document.getElementById('goalDate').oninput=()=>document.getElementById('goalResult').replaceChildren();
+    document.getElementById('findGoal').onclick=()=>{
+      const out=document.getElementById('goalResult');
+      const match=/^(\d{4})-(\d{2})$/.exec(document.getElementById('goalDate').value);
+      if(!match){out.textContent='Choose a target payoff month.';return}
+      const target=(Number(match[1])-draft.year)*12+Number(match[2])-draft.month;
+      if(target<1||target>1200){out.textContent='Choose a target within 1,200 months starting from '+planDate(draft,0)+'.';return}
+      if(!requireValidEventInputs()){out.textContent='Correct the highlighted event first.';return}
+      const goal=solvePayoff(draft,target);
+      if(goal.error){out.textContent=goal.error;return}
+      draft.emi=goal.emi;
+      document.getElementById('goalEmi').value=formatAmountInput(goal.emi);
+      renderPreview();
+      out.innerHTML='<strong>Suggested starting EMI &middot; '+esc(money(goal.emi,draft.currency))+'</strong><br>Projected payoff in '+esc(planDate(draft,goal.months-1))+' &middot; '+goal.count+' scheduled event'+(goal.count===1?'':'s')+' included. Select Update EMI to apply.';
+    };
+    document.getElementById('updateEmi').onclick=()=>{
+      const value=parseAmount(document.getElementById('goalEmi').value);
+      const out=document.getElementById('goalResult');
+      if(!Number.isFinite(value)||value<=0||value===Number(state.emi))return;
+      const proposal={...current(),emi:value};
+      const check=summary(proposal);
+      if(!check.complete){out.textContent='With the saved events, '+check.result.error+' Review your events before updating the EMI.';return}
+      confirmProposalSave(()=>{
+        state.emi=draft.emi=value;
+        update(false);
+        out.textContent=storageWarning || 'Starting EMI updated to '+money(value,state.currency)+'. Saved plan payoff: '+check.payoff+'.';
+      },'emi',proposal);
+    };
+    document.getElementById('applyExisting').onclick=()=>{
+      if(!requireValidEventInputs())return;
+      const proposal={...current(),actions:copy(draft.actions)};
+      const check=summary(proposal);
+      if(!check.complete){draftError('With the saved starting EMI, '+check.result.error);document.getElementById('draftError').scrollIntoView({block:'nearest'});return}
+      draftError('');
+      confirmProposalSave(()=>{
+        state.actions=proposal.actions;
+        sessionEventOrigins.delete(store.activeId);
+        update(false);
+        renderEvents();
+        document.getElementById('applyMessage').textContent=storageWarning || 'Events saved. The starting EMI is unchanged.';
+      },'existing',proposal);
+    };
   }
   const metricInfo = {
     principal:['Starting balance', (p,r)=>money(p.principal,p.currency)],
